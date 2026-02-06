@@ -9,8 +9,9 @@
   - [3. Create Wallets](#3-create-wallets)
   - [4. Register Wallets](#4-register-wallets)
   - [5. Additional Requirements](#5-additional-requirements)
-    - [Perplexity](#perplexicity-miner)
+    - [Perplexity](#perplexity-miner)
     - [Perplexica](#perplexica-miner)
+    - [Hybrid](#hybrid-miner)
 - [Running the Miner](#running-the-miner)
 - [Monitoring and Logging](#monitoring-and-logging)
 - [License](#license)
@@ -23,10 +24,11 @@
 
 This guide outlines the installation process for a Vericore miner.
 
-Two sample miners are provided:
+Three sample miners are provided:
 
 - **Perplexity Naive Miner** – Integrated with [Perplexity](https://www.perplexity.ai/)
 - **Perplexica Naive Miner** – Integrated with [Perplexica](https://github.com/ItzCrazyKns/Perplexica)
+- **Hybrid Miner** – Search discovery (SerpAPI or SearxNG) + fetch + extract + quote verification; conforms to [vericore_miner_strategy.md](vericore_miner_strategy.md) and [MINER_OUTPUT_SCHEMA.md](MINER_OUTPUT_SCHEMA.md)
 
 ## Prerequisites
 
@@ -155,12 +157,41 @@ or on Windows
 $env:PERPLEXICA_URL="<your_perplexica_url>"
 ```
 
+#### Hybrid Miner
+
+The **Hybrid** miner uses a search API for discovery, then fetches pages, extracts main text, and verifies excerpts on the page (no fabricated snippets). Set **one** of:
+
+- **SerpAPI** (recommended): get a key at [serpapi.com](https://serpapi.com/)
+  ```sh
+  export SERPAPI_KEY=<your_serpapi_key>
+  ```
+- **SearxNG** (self-hosted): use your instance base URL
+  ```sh
+  export SEARXNG_URL=https://search.example.com
+  ```
+
+Optional: comma-separated list of domains to exclude (e.g. known low-quality):
+```sh
+export MINER_BLACKLISTED_DOMAINS=example.com,spam.net
+```
+
 ## Running the Miner
 
 In one terminal window, navigate to the project directory and run:
 
+**Perplexity:**
 ```bash
 python -m miner.perplexity.miner --wallet.name bittensor --wallet.hotkey miner_hotkey --axon.ip=<EXTERNAL_IP> --axon.port 8901 --netuid 70
+```
+
+**Perplexica:**
+```bash
+python -m miner.perplexica.miner --wallet.name bittensor --wallet.hotkey miner_hotkey --axon.ip=<EXTERNAL_IP> --axon.port 8901 --netuid 70
+```
+
+**Hybrid** (search + fetch + verify):
+```bash
+python -m miner.hybrid.miner --wallet.name bittensor --wallet.hotkey miner_hotkey --axon.ip=<EXTERNAL_IP> --axon.port 8901 --netuid 70
 ```
 > **Note**: If you're not connecting to the Mainnet, use the following to specify a different network:
 > ```bash
