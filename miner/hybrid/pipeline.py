@@ -46,14 +46,14 @@ from shared.veridex_protocol import SourceEvidence
 # --- Constants (schema + strategy) ---
 MAX_EVIDENCE_ITEMS = 5
 MIN_EXCERPT_WORDS = 5
-CONNECT_TIMEOUT = 2.0
-READ_TIMEOUT = 4.0
+CONNECT_TIMEOUT = 1.5
+READ_TIMEOUT = 3.0
 TOTAL_PIPELINE_TIMEOUT = 25.0  # end-to-end budget
 MAX_SEARCH_RESULTS = 25  # max (url, snippet) from search before filter; larger pool = better domain diversity for fetch
-MAX_URLS_TO_FETCH = (
-  15  # fetch more pages so 5+ domains can contribute (many pages yield 0 candidates)
-)
-MAX_CONCURRENT_FETCHES = 6
+MAX_URLS_TO_FETCH = 10  # fewer pages for ~half fetch time; still enough for 5+ domains
+MAX_CONCURRENT_FETCHES = 8
+FETCH_EXTRACT_TIMEOUT = 6.5  # cap fetch+extract so slow URLs don't block
+MAX_HTML_BYTES = 500_000  # cap HTML size before extraction to speed parsing
 RELEVANCE_MIN_SCORE = (
   0.10  # min word-overlap; lower so more pages yield at least one candidate
 )
@@ -277,17 +277,91 @@ def _search_searxng(queries: List[str], base_url: str) -> List[Tuple[str, str]]:
   return results[:MAX_SEARCH_RESULTS]
 
 
-def search_discovery(statement: str) -> List[Tuple[str, str]]:
-  """Run multi-query search; return (url, search_snippet) list. Prefer SerpAPI then SearxNG."""
+async def _serpapi_one_query(
+  client: httpx.AsyncClient, query: str, api_key: str
+) -> List[Tuple[str, str]]:
+  """One SerpAPI request; returns (url, snippet) list for that query."""
+  out: List[Tuple[str, str]] = []
+  try:
+    r = await client.get(
+      "https://serpapi.com/search",
+      params={"q": query, "api_key": api_key, "num": 8},
+    )
+    r.raise_for_status()
+    data = r.json()
+    seen: set = set()
+    for item in data.get("organic_results") or []:
+      pair = _serpapi_extract_url_snippet(item)
+      if pair and pair[0] not in seen:
+        seen.add(pair[0])
+        out.append(pair)
+    out.extend(_serpapi_parse_extra_sources(data, seen))
+  except Exception as e:
+    bt.logging.warning(f"SerpAPI query failed: {e}")
+  return out
+
+
+async def _searxng_one_query(
+  client: httpx.AsyncClient, query: str, base_url: str
+) -> List[Tuple[str, str]]:
+  """One SearxNG request; returns (url, snippet) list for that query."""
+  out: List[Tuple[str, str]] = []
+  search_url = base_url.rstrip("/") + "/search"
+  try:
+    r = await client.get(
+      search_url,
+      params={"q": query, "format": "json"},
+    )
+    r.raise_for_status()
+    data = r.json()
+    for item in (data.get("results") or [])[:8]:
+      link = (item.get("url") or "").strip()
+      snippet = (item.get("content") or "").strip()
+      if link and link.startswith("https://"):
+        out.append((link, snippet))
+  except Exception as e:
+    bt.logging.warning(f"SearxNG query failed: {e}")
+  return out
+
+
+async def search_discovery_async(statement: str) -> List[Tuple[str, str]]:
+  """Run multi-query search in parallel; return (url, search_snippet) list. ~half the time of sequential."""
   queries = generate_queries(statement)
   if not queries:
     return []
+  to_run = queries[:3]
   api_key = os.environ.get("SERPAPI_KEY", "").strip()
   if api_key:
-    return _search_serpapi(queries, api_key)
+    async with httpx.AsyncClient(timeout=5.0) as client:
+      tasks = [_serpapi_one_query(client, q, api_key) for q in to_run]
+      per_query = await asyncio.gather(*tasks, return_exceptions=True)
+    results: List[Tuple[str, str]] = []
+    seen_urls: set = set()
+    for x in per_query:
+      if isinstance(x, Exception):
+        bt.logging.warning(f"SerpAPI parallel query failed: {x}")
+        continue
+      for url, snippet in x:
+        if url not in seen_urls:
+          seen_urls.add(url)
+          results.append((url, snippet))
+    return results[:MAX_SEARCH_RESULTS]
   searx_url = os.environ.get("SEARXNG_URL", "").strip()
   if searx_url:
-    return _search_searxng(queries, searx_url)
+    async with httpx.AsyncClient(timeout=6.0) as client:
+      tasks = [_searxng_one_query(client, q, searx_url) for q in to_run]
+      per_query = await asyncio.gather(*tasks, return_exceptions=True)
+    results = []
+    seen_urls = set()
+    for x in per_query:
+      if isinstance(x, Exception):
+        bt.logging.warning(f"SearxNG parallel query failed: {x}")
+        continue
+      for url, snippet in x:
+        if url not in seen_urls:
+          seen_urls.add(url)
+          results.append((url, snippet))
+    return results[:MAX_SEARCH_RESULTS]
   bt.logging.warning("No SERPAPI_KEY or SEARXNG_URL set; search discovery skipped.")
   return []
 
@@ -320,10 +394,12 @@ def _extract_main_text(html: str) -> str:
   """Extract main article content. Prefer trafilatura, fallback to BeautifulSoup."""
   if not html or len(html.strip()) < 100:
     return ""
+  if len(html) > MAX_HTML_BYTES:
+    html = html[:MAX_HTML_BYTES]
   try:
     if trafilatura is not None:
       text = trafilatura.extract(
-        html, include_comments=False, include_tables=False, no_fallback=False
+        html, include_comments=False, include_tables=False, no_fallback=True
       )
       if text and len(text.strip()) >= 50:
         return text.strip()
@@ -385,7 +461,7 @@ async def _fetch_one(
     timeout = httpx.Timeout(CONNECT_TIMEOUT, read=READ_TIMEOUT)
     try:
       async for attempt in AsyncRetrying(
-        stop=stop_after_attempt(3),
+        stop=stop_after_attempt(2),
         retry=retry_if_exception_type((httpx.TimeoutException, httpx.ConnectError)),
         wait=wait_exponential(multiplier=0.5, min=0.5, max=2),
         reraise=True,
@@ -394,7 +470,7 @@ async def _fetch_one(
           r = await client.get(url, timeout=timeout, headers=headers)
           if r.status_code != 200:
             return (url, "")
-          text = _extract_main_text(r.text)
+          text = await asyncio.to_thread(_extract_main_text, r.text)
           return (url, text)
     except Exception:
       return (url, "")
@@ -403,8 +479,9 @@ async def _fetch_one(
 async def fetch_and_extract(
   url_snippets: List[Tuple[str, str]],
   request_id: str,
+  timeout_s: Optional[float] = None,
 ) -> List[Tuple[str, str, str]]:
-  """Returns list of (url, search_snippet, page_text)."""
+  """Returns list of (url, search_snippet, page_text). If timeout_s is set, returns partial results when deadline is hit."""
   to_fetch = url_snippets[:MAX_URLS_TO_FETCH]
   sem = asyncio.Semaphore(MAX_CONCURRENT_FETCHES)
   results: List[Tuple[str, str, str]] = []
@@ -412,14 +489,36 @@ async def fetch_and_extract(
     follow_redirects=True,
     headers={"User-Agent": "Mozilla/5.0 (compatible; VericoreMiner/1.0)"},
   ) as client:
-    tasks = [_fetch_one(client, url, sem) for url, _ in to_fetch]
-    done = await asyncio.gather(*tasks, return_exceptions=True)
-    for i, d in enumerate(done):
-      if isinstance(d, Exception):
-        continue
-      url, page_text = d
-      search_snippet = to_fetch[i][1] if i < len(to_fetch) else ""
-      results.append((url, search_snippet, page_text or ""))
+    task_list = [
+      asyncio.create_task(_fetch_one(client, url, sem)) for url, _ in to_fetch
+    ]
+    if timeout_s is not None and timeout_s > 0:
+      done_set, pending = await asyncio.wait(
+        task_list, timeout=timeout_s, return_when=asyncio.ALL_COMPLETED
+      )
+      for t in pending:
+        t.cancel()
+      # Preserve order: iterate by index and collect completed results
+      for i, t in enumerate(task_list):
+        if t in done_set and not t.cancelled():
+          try:
+            url, page_text = t.result()
+            search_snippet = to_fetch[i][1] if i < len(to_fetch) else ""
+            results.append((url, search_snippet, page_text or ""))
+          except Exception:
+            pass
+      if pending:
+        bt.logging.debug(
+          f"{request_id} | Fetch timeout: {len(results)}/{len(to_fetch)} pages in time"
+        )
+    else:
+      done = await asyncio.gather(*task_list, return_exceptions=True)
+      for i, d in enumerate(done):
+        if isinstance(d, Exception):
+          continue
+        url, page_text = d
+        search_snippet = to_fetch[i][1] if i < len(to_fetch) else ""
+        results.append((url, search_snippet, page_text or ""))
   return results
 
 
@@ -524,7 +623,7 @@ async def _pipeline_core(
   t0 = time.perf_counter()
 
   t1 = time.perf_counter()
-  url_snippets = search_discovery(statement)
+  url_snippets = await search_discovery_async(statement)
   if preferred_sources:
     for u in preferred_sources:
       if (
@@ -547,7 +646,9 @@ async def _pipeline_core(
     return [], timings
 
   t3 = time.perf_counter()
-  fetched = await fetch_and_extract(url_snippets, request_id)
+  fetched = await fetch_and_extract(
+    url_snippets, request_id, timeout_s=FETCH_EXTRACT_TIMEOUT
+  )
   timings["fetch_s"] = time.perf_counter() - t3
   timings["urls_fetched"] = len(fetched)
 
