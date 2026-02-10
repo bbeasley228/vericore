@@ -50,9 +50,13 @@ CONNECT_TIMEOUT = 2.0
 READ_TIMEOUT = 4.0
 TOTAL_PIPELINE_TIMEOUT = 25.0  # end-to-end budget
 MAX_SEARCH_RESULTS = 25  # max (url, snippet) from search before filter; larger pool = better domain diversity for fetch
-MAX_URLS_TO_FETCH = 12  # fetch more pages so we can fill 5 evidence slots (some fetches fail or yield no verified snippet)
+MAX_URLS_TO_FETCH = (
+  15  # fetch more pages so 5+ domains can contribute (many pages yield 0 candidates)
+)
 MAX_CONCURRENT_FETCHES = 6
-RELEVANCE_MIN_SCORE = 0.12  # min word-overlap with statement; slightly lower to allow more candidates per page
+RELEVANCE_MIN_SCORE = (
+  0.10  # min word-overlap; lower so more pages yield at least one candidate
+)
 
 # Search engine hostnames to reject (validator penalty)
 SEARCH_DOMAIN_SUBSTRINGS = (
