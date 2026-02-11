@@ -178,105 +178,6 @@ def _serpapi_extract_url_snippet(
   return (link, snippet)
 
 
-def _serpapi_parse_extra_sources(data: dict, seen_urls: set) -> List[Tuple[str, str]]:
-  """Parse answer_box and knowledge_graph from SerpAPI response when they provide URLs."""
-  extra: List[Tuple[str, str]] = []
-
-  # answer_box: can have link + answer/snippet (e.g. type "organic_result" or direct answer with source link)
-  answer_box = data.get("answer_box")
-  if isinstance(answer_box, dict):
-    link = (answer_box.get("link") or answer_box.get("redirect_link") or "").strip()
-    if link and link.startswith("https://") and link not in seen_urls:
-      snippet = (
-        answer_box.get("answer")
-        or answer_box.get("snippet")
-        or answer_box.get("content")
-        or ""
-      ).strip()
-      extra.append((link, snippet))
-      seen_urls.add(link)
-
-  # knowledge_graph: source (name/link), website, and sometimes related links
-  kg = data.get("knowledge_graph")
-  if isinstance(kg, dict):
-    # Primary source link
-    source = kg.get("source")
-    if isinstance(source, dict):
-      link = (source.get("link") or source.get("redirect_link") or "").strip()
-      if link and link.startswith("https://") and link not in seen_urls:
-        snippet = (kg.get("description") or source.get("name") or "").strip()
-        extra.append((link, snippet))
-        seen_urls.add(link)
-    # Website (e.g. official site)
-    website = kg.get("website")
-    if isinstance(website, dict):
-      link = (website.get("link") or website.get("redirect_link") or "").strip()
-      if link and link.startswith("https://") and link not in seen_urls:
-        snippet = (kg.get("description") or "").strip()
-        extra.append((link, snippet))
-        seen_urls.add(link)
-
-  return extra
-
-
-def _search_serpapi(queries: List[str], api_key: str) -> List[Tuple[str, str]]:
-  """Returns list of (url, snippet_from_search). Uses organic_results, answer_box, and knowledge_graph when they have URLs."""
-  results: List[Tuple[str, str]] = []
-  seen_urls: set = set()
-  for q in queries[:3]:  # limit to 3 to stay within time
-    try:
-      with httpx.Client(timeout=5.0) as client:
-        r = client.get(
-          "https://serpapi.com/search",
-          params={"q": q, "api_key": api_key, "num": 8},
-        )
-        r.raise_for_status()
-        data = r.json()
-
-      # 1) Organic results (main web results; always have link + snippet)
-      organics = data.get("organic_results") or []
-      for item in organics:
-        pair = _serpapi_extract_url_snippet(item)
-        if pair and pair[0] not in seen_urls:
-          seen_urls.add(pair[0])
-          results.append(pair)
-
-      # 2) Answer box / knowledge graph when they provide a URL (adds diversity, often authoritative)
-      results.extend(_serpapi_parse_extra_sources(data, seen_urls))
-    except Exception as e:
-      bt.logging.warning(f"SerpAPI query failed: {e}")
-    if len(results) >= MAX_SEARCH_RESULTS:
-      break
-  return results[:MAX_SEARCH_RESULTS]
-
-
-def _search_searxng(queries: List[str], base_url: str) -> List[Tuple[str, str]]:
-  """Returns list of (url, snippet). base_url e.g. https://search.example.com."""
-  results: List[Tuple[str, str]] = []
-  seen_urls: set = set()
-  search_url = base_url.rstrip("/") + "/search"
-  for q in queries[:3]:
-    try:
-      with httpx.Client(timeout=6.0) as client:
-        r = client.get(
-          search_url,
-          params={"q": q, "format": "json"},
-        )
-        r.raise_for_status()
-        data = r.json()
-      for item in (data.get("results") or [])[:8]:
-        link = (item.get("url") or "").strip()
-        snippet = (item.get("content") or "").strip()
-        if link and link not in seen_urls and link.startswith("https://"):
-          seen_urls.add(link)
-          results.append((link, snippet))
-    except Exception as e:
-      bt.logging.warning(f"SearxNG query failed: {e}")
-    if len(results) >= MAX_SEARCH_RESULTS:
-      break
-  return results[:MAX_SEARCH_RESULTS]
-
-
 async def _serpapi_one_query(
   client: httpx.AsyncClient, query: str, api_key: str
 ) -> List[Tuple[str, str]]:
@@ -295,7 +196,33 @@ async def _serpapi_one_query(
       if pair and pair[0] not in seen:
         seen.add(pair[0])
         out.append(pair)
-    out.extend(_serpapi_parse_extra_sources(data, seen))
+    # answer_box and knowledge_graph: extra URLs (e.g. direct answer source, official site)
+    answer_box = data.get("answer_box")
+    if isinstance(answer_box, dict):
+      link = (answer_box.get("link") or answer_box.get("redirect_link") or "").strip()
+      if link and link.startswith("https://") and link not in seen:
+        snippet = (
+          answer_box.get("answer")
+          or answer_box.get("snippet")
+          or answer_box.get("content")
+          or ""
+        ).strip()
+        out.append((link, snippet))
+        seen.add(link)
+    kg = data.get("knowledge_graph")
+    if isinstance(kg, dict):
+      source = kg.get("source")
+      if isinstance(source, dict):
+        link = (source.get("link") or source.get("redirect_link") or "").strip()
+        if link and link.startswith("https://") and link not in seen:
+          out.append((link, (kg.get("description") or source.get("name") or "").strip()))
+          seen.add(link)
+      website = kg.get("website")
+      if isinstance(website, dict):
+        link = (website.get("link") or website.get("redirect_link") or "").strip()
+        if link and link.startswith("https://") and link not in seen:
+          out.append((link, (kg.get("description") or "").strip()))
+          seen.add(link)
   except Exception as e:
     bt.logging.warning(f"SerpAPI query failed: {e}")
   return out
