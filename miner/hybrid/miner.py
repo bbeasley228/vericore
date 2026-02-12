@@ -8,6 +8,7 @@ import argparse
 import traceback
 import asyncio
 import logging
+import threading
 from typing import Tuple, Set, Optional
 
 import bittensor as bt
@@ -20,6 +21,32 @@ from shared.veridex_protocol import VericoreSynapse, SourceEvidence
 from miner.hybrid.pipeline import run_pipeline_async
 
 load_dotenv()
+
+
+def _run_async_from_sync(coro):
+    """Run a coroutine from synchronous code without assuming we own the event loop.
+    Bittensor axon may call our forward from an already-running loop, so asyncio.run()
+    would raise. Run the coroutine in a dedicated thread with its own loop instead.
+    """
+    result = [None]
+    exception = [None]
+
+    def run():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            result[0] = loop.run_until_complete(coro)
+        except Exception as e:
+            exception[0] = e
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if exception[0] is not None:
+        raise exception[0]
+    return result[0]
 
 # bt.logging.set_trace()  # uncomment for verbose trace
 
@@ -145,7 +172,7 @@ class Miner:
             return synapse
 
         try:
-            evidence = asyncio.run(
+            evidence = _run_async_from_sync(
                 run_pipeline_async(
                     statement=statement.strip(),
                     request_id=request_id,

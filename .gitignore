@@ -7,3 +7,5 @@ output/
 results/
 .idea/
 .env
+.venv/
+.DS_Store
